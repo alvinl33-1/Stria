@@ -66,6 +66,17 @@ module sampleIdentity 'modules/identity.bicep' = {
   }
 }
 
+// 5.4b: the migration job gets its own identity. Its PostgreSQL role owns the tables, so it is the
+// only workload with DDL rights; id-stria-demo keeps the server's DML (infra/postgres/converge-roles.sql).
+module migrateIdentity 'modules/identity.bicep' = {
+  name: 'migrate-identity'
+  params: {
+    name: 'id-stria-migrate-${environmentName}'
+    location: location
+    tags: tags
+  }
+}
+
 module monitoring 'modules/monitoring.bicep' = {
   name: 'monitoring'
   params: {
@@ -85,6 +96,7 @@ module registry 'modules/registry.bicep' = {
     pullPrincipalIds: [
       identity.outputs.principalId
       sampleIdentity.outputs.principalId
+      migrateIdentity.outputs.principalId
     ]
   }
 }
@@ -132,7 +144,9 @@ module environment 'modules/environment.bicep' = {
 
 // No password: Username is the identity's PostgreSQL role, and the token is the password.
 // VerifyFull checks the server certificate and host name, because that token is a bearer credential.
-var connectionString = 'Host=${postgres.outputs.fqdn};Port=5432;Database=${postgres.outputs.databaseName};Username=${identity.outputs.name};Ssl Mode=VerifyFull'
+var postgresTarget = 'Host=${postgres.outputs.fqdn};Port=5432;Database=${postgres.outputs.databaseName}'
+var connectionString = '${postgresTarget};Username=${identity.outputs.name};Ssl Mode=VerifyFull'
+var migrateConnectionString = '${postgresTarget};Username=${migrateIdentity.outputs.name};Ssl Mode=VerifyFull'
 
 module server 'modules/server.bicep' = if (deployApps) {
   name: 'server'
@@ -177,11 +191,11 @@ module migrate 'modules/migrate.bicep' = if (deployApps) {
     location: location
     tags: tags
     environmentId: environment.outputs.id
-    identityId: identity.outputs.id
-    identityClientId: identity.outputs.clientId
+    identityId: migrateIdentity.outputs.id
+    identityClientId: migrateIdentity.outputs.clientId
     registryServer: registry.outputs.loginServer
     image: '${registry.outputs.loginServer}/stria-migrator:${imageTag}'
-    connectionString: connectionString
+    connectionString: migrateConnectionString
   }
 }
 
@@ -217,6 +231,7 @@ module deployAccess 'modules/deploy-access.bicep' = if (deployApps) {
     migrateJobName: migrate!.outputs.name
     appIdentityName: identity.outputs.name
     sampleIdentityName: sampleIdentity.outputs.name
+    migrateIdentityName: migrateIdentity.outputs.name
     postgresServerName: postgres.outputs.name
   }
 }

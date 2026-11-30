@@ -239,8 +239,8 @@ test fails, roll back to the previous tag automatically.
 | 5.1 `scripts/hosted-smoke.sh` | Merged #43 | 11 checks pass live; planted defects fail (exit 2 misuse, exit 1 failure) |
 | 5.2 Deploy job | Done: merged #46, fix #47; deployed 2026-11-23 | Run 45253367067 deployed `sha-b790e3b` end to end after approval: OIDC login, push, migration job, both apps on new ready revisions, 11 smoke checks green (3 min after approval). The first run (#46) exercised the rollback for real |
 | 5.3 Live image tag for `azd provision` | Done: merged #49 2026-11-25 (CI deployed `sha-e95acb8`) | `scripts/preprovision.sh`, declared in `azure.yaml`, reads all three images, requires one `sha-` tag and sets `STRIA_IMAGE_TAG`; fails on PostgreSQL not Ready or any `az` error other than not-found. 13 stub scenarios on bash 3.2 and 5.3, a planted defect caught; live `azd hooks run preprovision` reset a planted `sha-stale` to `sha-b790e3b`. Not yet observed: a real `azd provision` resolving parameters after the hook's write (azd docs and #4611 say it does) |
-| 5.4a Sample service identity | Planned (design below) | `id-stria-sample` with AcrPull and Key Vault Secrets User on the one secret `paymentgateway-key`; no PostgreSQL role. Bicep only |
-| 5.4b Migrator identity + database split | Planned (design below) | `id-stria-migrate` owns the tables (option A); `id-stria-demo` keeps the server's DML only, `KillSwitchEvents` becomes insert-only for it. Bicep + a converge SQL script tested by Testcontainers |
+| 5.4a Sample service identity | Done: merged #50 2026-11-26 (CI deployed `sha-68dc9ab`, run 45898600906) | Live checks 2026-11-27: `id-stria-sample-demo` holds exactly AcrPull (registry) and Secrets User (`secrets/paymentgateway-key`); the CI deploy updated the sample through the deploy identity's Managed Identity Operator (revision `--0000006` Healthy, pulls as the new identity); smoke test passed, no rollback. Design below: `id-stria-sample` with AcrPull and Key Vault Secrets User on the one secret `paymentgateway-key`; no PostgreSQL role. Bicep only |
+| 5.4b Migrator identity + database split | In review: PR opened 2026-11-29 from `phase-3/migrator-identity` (all gates green locally, 195/195 tests) | `id-stria-migrate` owns the tables (option A); `id-stria-demo` keeps the server's DML only, `KillSwitchEvents` becomes insert-only for it. Bicep + a converge SQL script tested by Testcontainers |
 
 **OIDC subject.** This repository uses GitHub's immutable subjects (`use_immutable_subject:
 true`), so the federated credential trusts
@@ -342,15 +342,38 @@ Secrets User). After 5.4 each workload holds only what its code uses:
   `REASSIGN OWNED BY "id-stria-demo" TO "id-stria-migrate"`. It sets default privileges for tables
   the migrator creates later, grants the server's table rights explicitly, revokes
   `UPDATE, DELETE, TRUNCATE` on `KillSwitchEvents` and all rights on `__EFMigrationsHistory`, and
-  revokes `CREATE` on `public` from the server.
+  revokes `CREATE` on `public` from the server and from `PUBLIC`. The file is
+  `infra/postgres/converge-roles.sql`, run with `psql -v app_role=… -v migrate_role=… -f …`.
+  It sets `ON_ERROR_STOP` itself.
   - Verified 2026-11-25 on PostgreSQL 16.16 (a superuser stood in for the Azure admin). It gives
     the same end state for the existing environment (app owns the tables) and a fresh one (the
     migrator created them), and a second run changes nothing.
+  - **Corrected 2026-11-28** (the draft test showed it): in a fresh environment, the `REVOKE`s on
+    `KillSwitchEvents` and `__EFMigrationsHistory` are no-ops. The first migration runs before the
+    script has set any default privileges, so those tables never got the server's rights. The
+    `REVOKE`s matter once the default privileges exist before a table is created, for example
+    after the tables are recreated. They stay in the script, and the test covers that case as a
+    third start state, `Rebuilt`.
+  - `REVOKE CREATE ON SCHEMA public FROM PUBLIC` is unconditional (it was conditional on ⚠ live
+    #2). If `PUBLIC` doesn't hold `CREATE`, it does nothing, and the test's setup grants `CREATE`
+    to `PUBLIC` (Azure's worst case).
   - Role names stay out of EF migrations, because Compose and tests have no `id-stria-*` roles.
 - Test: MSTest + Testcontainers creates both roles with passwords, applies the real migrations as
   `id-stria-demo`, runs the **same file**, and asserts the permission matrix with real logins
   (`42501` on the denied rows). Planted defects that must fail it: `UPDATE` granted on
   `KillSwitchEvents`, the `REVOKE CREATE` removed, the default-privileges line removed.
+  - As drafted (`Stria.Tests/DatabaseRolesTests.cs`, 37 cases): it runs the file with the
+    container's real `psql`, on three start states (`AppOwnsTables`, `Fresh`, `Rebuilt`). The
+    server's role runs its real code paths: inject, engage and release the kill switch, the
+    retention sweep's `DELETE`. Eight statements must fail with `42501`. The migrator runs DDL,
+    and a table it creates reaches the server. A second run must leave the owners and access
+    lists unchanged, and a missing `-v` must make `psql` exit 3. Seven planted defects (each line
+    of the script removed in turn, `ON_ERROR_STOP` included) each turn it red. The full suite
+    passed, 195/195.
+  - `infra-validate`'s format check runs `diff -ru` on all of `infra/` against the formatted
+    `.bicep` output, so any other file fails it. It now excludes `postgres/` as well as
+    `*.bicepparam`. Excluding `*.sql` would not work: diff reports the folder itself as
+    "Only in infra" before it looks at the files inside.
 - Live order:
   1. PostgreSQL `Ready`; `azd provision` (the identity exists and the job switches; the job pulls
      only when it runs).
@@ -369,9 +392,10 @@ Secrets User). After 5.4 each workload holds only what its code uses:
   public TO "id-stria-demo"`; revert the Bicep change and provision.
 - To prove live (⚠): that the Azure admin (`azure_pg_admin`, not a superuser) may run the
   `REASSIGN`; Learn documents the extended `azure_pg_admin` rights. Also whether `PUBLIC` holds
-  `CREATE` on `public` (Learn says new Azure databases may grant it); if it does, the script
-  must also run `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, because a role-level revoke doesn't
-  remove a privilege granted through `PUBLIC` (shown locally).
+  `CREATE` on `public` (Learn says new Azure databases may grant it). The script now always runs
+  `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, because a role-level revoke doesn't remove a
+  privilege granted through `PUBLIC` (shown locally). Record `\dn+ public` before and after
+  anyway.
 
 *Not fixed by 5.4:* the `0.0.0.0` firewall rule (private networking is a production item), the
 server's vault-wide Secrets User (narrowing it is the same move as 5.4a), and deploy access =

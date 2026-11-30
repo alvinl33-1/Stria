@@ -189,7 +189,7 @@ jobs:
           for f in infra/main.bicep infra/modules/*.bicep; do
             az bicep format --file "$f" --outdir "$RUNNER_TEMP/fmt/$(dirname "$f")" --only-show-errors
           done
-          if ! diff -ru --exclude='*.bicepparam' infra "$RUNNER_TEMP/fmt/infra"; then
+          if ! diff -ru --exclude='*.bicepparam' --exclude=postgres infra "$RUNNER_TEMP/fmt/infra"; then
             echo "::error::infra/ is not formatted. Run: az bicep format --file <file> for each file above."
             exit 1
           fi
