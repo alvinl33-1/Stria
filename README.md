@@ -87,8 +87,9 @@ curl -i http://localhost:8080/readyz
 The hosted demo is one resource group, `rg-stria-demo`, described entirely by `infra/`. It contains:
 - PostgreSQL Flexible Server (B1ms, Entra sign-in only).
 - A Container Apps environment with `stria-server` (public HTTPS), `sample-payment-gateway` (internal only) and the `stria-migrate` job.
-- Azure Container Registry, Key Vault, a storage account for the Data Protection keys, Log Analytics with Application Insights, a monthly budget, and three user-assigned managed identities, each holding only the roles its workload uses:
-  - `id-stria-<env>`: `stria-server` and the migration job.
+- Azure Container Registry, Key Vault, a storage account for the Data Protection keys, Log Analytics with Application Insights, a monthly budget, and four user-assigned managed identities, each holding only the roles its workload uses:
+  - `id-stria-<env>`: `stria-server`. Its database role reads and writes the two tables but can't change the schema, and `KillSwitchEvents` is insert-only for it.
+  - `id-stria-migrate-<env>`: the migration job. It can pull images, and its database role owns the tables.
   - `id-stria-sample-<env>`: the sample service. It can pull images and read the one secret `paymentgateway-key`, and has no database role.
   - `id-stria-deploy-<env>`: the GitHub deploy job (OIDC, no secret).
 
@@ -130,7 +131,7 @@ eval "$(azd env get-values)"   # loads AZURE_KEY_VAULT_NAME, POSTGRES_HOST, ... 
 
 `azd` warns "Role assignment permissions at the target scopes were not verified" on every provision. Its pre-check only looks at the subscription, while the role assignments sit on individual resources. If you are Owner of the subscription (`az role assignment list --assignee <your object id> --scope /subscriptions/<id>`), the permission is inherited and you can answer **Yes**. The preview also lists `Modify` for existing resources whose service-filled defaults (for example PostgreSQL `storage.tier`) aren't in the template; those are what-if noise. Stop only on a `Delete`.
 
-**3. Give the managed identity a database role.** The server accepts only Entra tokens, so first make yourself its Entra admin. Then add a temporary firewall rule for your IP; the permanent rule admits only Azure services.
+**3. Give the managed identities database roles.** The server accepts only Entra tokens, so first make yourself its Entra admin. Then add a temporary firewall rule for your IP; the permanent rule admits only Azure services.
 
 ```sh
 ME="$(az ad signed-in-user show --query userPrincipalName -o tsv)"
@@ -142,15 +143,17 @@ az postgres flexible-server firewall-rule create -g "$AZURE_RESOURCE_GROUP" -s "
 
 export PGPASSWORD="$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)"
 psql "host=$POSTGRES_HOST dbname=postgres sslmode=verify-full sslrootcert=system user=$ME" \
-  -c "SELECT * FROM pgaadauth_create_principal('id-stria-demo', false, false);"
+  -c "SELECT * FROM pgaadauth_create_principal('id-stria-demo', false, false);" \
+  -c "SELECT * FROM pgaadauth_create_principal('id-stria-migrate-demo', false, false);"
 psql "host=$POSTGRES_HOST dbname=stria sslmode=verify-full sslrootcert=system user=$ME" \
-  -c 'GRANT USAGE, CREATE ON SCHEMA public TO "id-stria-demo";'
+  -c 'GRANT USAGE, CREATE ON SCHEMA public TO "id-stria-migrate-demo";' \
+  -c 'GRANT USAGE ON SCHEMA public TO "id-stria-demo";'
 
 az postgres flexible-server firewall-rule delete -g "$AZURE_RESOURCE_GROUP" -s "$POSTGRES_SERVER_NAME" -n operator-setup --yes
 unset PGPASSWORD
 ```
 
-The `firewall-rule` commands take the server with `-s` and the rule name with `-n`. If you sign in with a personal Microsoft account, `$ME` is your `…#EXT#@<tenant>.onmicrosoft.com` name; keep it quoted, and the `psql` user must be exactly that name. The role name must match the identity's name, `id-stria-<environment>`. The app and the migration job currently share this identity, so it owns the tables it creates. Splitting DDL from DML rights is an open Step 4 decision.
+The `firewall-rule` commands take the server with `-s` and the rule name with `-n`. If you sign in with a personal Microsoft account, `$ME` is your `…#EXT#@<tenant>.onmicrosoft.com` name; keep it quoted, and the `psql` user must be exactly that name. Each role name must match its identity's name: `id-stria-<environment>` for the server and `id-stria-migrate-<environment>` for the migration job. The migrator's role creates and owns the tables. The server's role gets its table rights only in step 6, after the first migration.
 
 **4. Store the secrets in Key Vault.** `read -s` keeps the values out of your shell history. Run the `read` line **on its own**, then paste the secret: if you paste the whole block, `read` can take an empty line and the first `secret set` fails with `--value` missing. Paste the client secret's **Value** (copy icon, shown only once at creation), not its Secret ID or the table row. On macOS, `ENTRA_SECRET="$(pbpaste)"` is a reliable alternative; check `echo ${#ENTRA_SECRET}` (about 40) before storing. Generate the data-plane key as in [Run with Docker Compose](#run-with-docker-compose).
 
@@ -199,6 +202,19 @@ az containerapp job execution list -n "$STRIA_MIGRATE_JOB_NAME" -g "$AZURE_RESOU
 
 ```sh
 az containerapp job logs show -n "$STRIA_MIGRATE_JOB_NAME" -g "$AZURE_RESOURCE_GROUP" --container migrate --tail 40
+```
+
+Then give the server its table rights with `infra/postgres/converge-roles.sql`. Until that script runs, `/readyz` answers 200 (the server can connect), but every API call that touches a table fails with `permission denied`. The script runs in one transaction and stops at the first error. Running it again changes nothing, so it is safe to repeat. `$ME` is the name from step 3:
+
+```sh
+MYIP=$(curl -s https://api.ipify.org)
+az postgres flexible-server firewall-rule create -g "$AZURE_RESOURCE_GROUP" -s "$POSTGRES_SERVER_NAME" \
+  -n operator-setup --start-ip-address "$MYIP" --end-ip-address "$MYIP"
+export PGPASSWORD="$(az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv)"
+psql "host=$POSTGRES_HOST dbname=stria sslmode=verify-full sslrootcert=system user=$ME" \
+  -v app_role=id-stria-demo -v migrate_role=id-stria-migrate-demo -f infra/postgres/converge-roles.sql
+az postgres flexible-server firewall-rule delete -g "$AZURE_RESOURCE_GROUP" -s "$POSTGRES_SERVER_NAME" -n operator-setup --yes
+unset PGPASSWORD
 ```
 
 **7. Register the hosted redirect URIs** on the Entra app registration (Authentication → Web): `$STRIA_SERVER_URL/signin-oidc` and `$STRIA_SERVER_URL/signout-callback-oidc`.
@@ -261,6 +277,8 @@ azd provision --preview
 A failed release rolls itself back. To return to an earlier release on purpose, run the **Deploy** workflow (`.github/workflows/deploy.yml`) from `main` with `image_tag` set to that `sha-` tag. It needs the same approval, never builds, and runs the same script without `--push`, so the tag must already be in the registry. `scripts/deploy-demo.sh <tag>` does the same from a terminal.
 
 Migrations are forward-only. A rollback runs the previous code against the current schema, so every migration has to stay compatible with the release before it. If one isn't, roll forward with a fix instead.
+
+A new table reaches the server through the migrator's default privileges (`SELECT, INSERT, UPDATE, DELETE`). If the server must only append to it, as with `KillSwitchEvents`, add a `REVOKE` for that table to `infra/postgres/converge-roles.sql` and to `Stria.Tests/DatabaseRolesTests.cs`, and run the script after the migration.
 
 ### Save money between demos
 

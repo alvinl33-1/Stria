@@ -1,5 +1,5 @@
-// A user-assigned identity. main.bicep creates three: one for stria-server and the migration job,
-// one for the sample service (5.4a), and one the GitHub deploy job signs in as (Sprint 5). Each
+// A user-assigned identity. main.bicep creates four: one each for stria-server, the sample service
+// (5.4a) and the migration job (5.4b), and one the GitHub deploy job signs in as (Sprint 5). Each
 // exists before anything uses it, so its role assignments are already in place on the first pull
 // and the first token.
 param name string

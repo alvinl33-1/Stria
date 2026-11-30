@@ -17,6 +17,7 @@ param sampleAppName string
 param migrateJobName string
 param appIdentityName string
 param sampleIdentityName string
+param migrateIdentityName string
 param postgresServerName string
 
 var acrPushRoleId = '8311e382-0749-4cb8-b61a-304f252e45ec'
@@ -64,6 +65,10 @@ resource appIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-3
 
 resource sampleIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: sampleIdentityName
+}
+
+resource migrateIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: migrateIdentityName
 }
 
 resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2024-08-01' existing = {
@@ -126,6 +131,16 @@ resource appIdentityOperator 'Microsoft.Authorization/roleAssignments@2022-04-01
 resource sampleIdentityOperator 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   name: guid(sampleIdentity.id, principalId, managedIdentityOperatorRoleId)
   scope: sampleIdentity
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', managedIdentityOperatorRoleId)
+    principalId: principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource migrateIdentityOperator 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(migrateIdentity.id, principalId, managedIdentityOperatorRoleId)
+  scope: migrateIdentity
   properties: {
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', managedIdentityOperatorRoleId)
     principalId: principalId

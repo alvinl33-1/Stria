@@ -62,13 +62,16 @@ public sealed class PostgresFixture : IAsyncDisposable
 /// </summary>
 public static class DockerRequirement
 {
-    public static bool TryStart(PostgresFixture fixture, out string? failureReason)
+    public static bool TryStart(PostgresFixture fixture, out string? failureReason) =>
+        TryStart(fixture.StartAsync, out failureReason);
+    /// <summary>The same rule for a test class that builds its own container.</summary>
+    public static bool TryStart(Func<Task> start, out string? failureReason)
     {
         try
         {
             // Blocking here is fine: [ClassInitialize] is already async-friendly and this is
             // the single point where the container is started.
-            fixture.StartAsync().GetAwaiter().GetResult();
+            start().GetAwaiter().GetResult();
             failureReason = null;
             return true;
         }

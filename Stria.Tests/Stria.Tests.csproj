@@ -26,6 +26,11 @@
     </ItemGroup>
 
     <ItemGroup>
+      <!-- 5.4b: DatabaseRolesTests runs the same file the Entra admin runs, not a copy. -->
+      <None Include="..\infra\postgres\converge-roles.sql" Link="TestAssets\converge-roles.sql" CopyToOutputDirectory="PreserveNewest" />
+    </ItemGroup>
+
+    <ItemGroup>
         <Using Include="Microsoft.VisualStudio.TestTools.UnitTesting" />
     </ItemGroup>
 
